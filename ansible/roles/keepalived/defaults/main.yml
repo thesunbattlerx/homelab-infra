@@ -1,0 +1,16 @@
+# Paires HA : variables de paire dans group_vars/<paire>.yml, de nœud dans host_vars/<hôte>.yml,
+# auth_pass VRRP dans group_vars/ha/vault.yml (Ansible Vault, dict vault_ka_auth_pass[<paire>]).
+# Nom du nœud dans les messages VRRP (par défaut son nom d'inventaire, écrasable dans host_vars).
+ka_router_id: "{{ inventory_hostname }}"
+# true = après une bascule, la VIP RESTE sur le nouveau nœud même quand l'ancien revient (utile avec une base
+# de données répliquée : on ne veut pas revenir sur un nœud dont les données sont en retard).
+ka_nopreempt: false
+# Script appelé à chaque changement d'état (MASTER/BACKUP/FAULT) → message Telegram via le hub n8n.
+ka_notify: /usr/local/sbin/keepalived-notify
+# Racine du dépôt homelab-iac (les scripts copiés viennent de scripts/). playbook_dir = dossier du playbook
+# lancé (ansible/) ; le test CI, lancé depuis ansible/tests/, la redéfinit.
+ka_repo_root: "{{ playbook_dir }}/.."
+# false uniquement dans le test CI : pas de systemd dans un conteneur Docker (ni démarrage, ni rechargement).
+ka_manage_service: true
+# Passerelle du LAN, cible du contrôle d'isolement chk_isole (avec l'IP du partenaire de paire).
+ka_passerelle: 10.10.1.254

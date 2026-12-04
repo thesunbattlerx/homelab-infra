@@ -1,0 +1,18 @@
+# yamllint (CI Gitea Actions). Base « default », adaptée au style du dépôt.
+extends: default
+# vault.yml est chiffré (texte $ANSIBLE_VAULT…) : rien à vérifier dedans.
+# prometheus/ : copie à l'octet près des fichiers en place (scripts/prometheus/export.sh) ; validés par promtool
+# dans le job « yaml » de la CI, plus pertinent que le style yamllint pour ces fichiers.
+ignore: |
+  ansible/group_vars/ha/vault.yml
+  prometheus/
+# Chaque règle se règle ou se désactive (disable). Liste : https://yamllint.readthedocs.io/en/stable/rules.html
+# Pour ignorer une seule ligne : « # yamllint disable-line rule:<nom> » au bout de la ligne.
+rules:
+  line-length: {max: 160}
+  document-start: disable
+  truthy: {check-keys: false}
+  comments: {min-spaces-from-content: 1}
+  braces: {max-spaces-inside: 1}       # style { clé: valeur } de l'inventaire et des host_vars
+  comments-indentation: disable
+  octal-values: {forbid-implicit-octal: true, forbid-explicit-octal: true}   # exigé par ansible-lint

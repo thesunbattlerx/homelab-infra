@@ -1,0 +1,4 @@
+// Déposé par le rôle common (homelab-iac) : APT efface les .deb une fois installés
+// (sinon /var/cache/apt/archives grossit à chaque mise à jour ; le cache du homelab, VIP .133, les garde déjà).
+APT::Keep-Downloaded-Packages "false";
+Binary::apt::APT::Keep-Downloaded-Packages "false";

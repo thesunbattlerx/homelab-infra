@@ -1,0 +1,76 @@
+# =====================================================================================================
+# Rôle « keepalived » : une VIP (adresse IP virtuelle) partagée par 2 conteneurs, grâce au protocole VRRP.
+#
+# Principe : les 2 nœuds d'une paire s'envoient un message toutes les secondes (advert_int 1).
+#   - Le nœud de plus haute priorité (MASTER) porte la VIP.
+#   - Si le MASTER se tait, ou si son script de contrôle (vrrp_script) échoue, l'autre prend la VIP en ~3 s.
+#   - Les clients ne connaissent que la VIP : ils ne voient pas la bascule.
+#
+# Où sont les réglages (aucun n'est en dur ici) :
+#   group_vars/<paire>.yml          → ce qui est COMMUN aux 2 nœuds (VIP, VRID, script de contrôle…)
+#   host_vars/<hôte>.yml            → ce qui est PROPRE à un nœud (IP, priorité, état initial)
+#   group_vars/ha/vault.yml         → mots de passe VRRP, CHIFFRÉS par Ansible Vault
+#   templates/keepalived.conf.j2    → le modèle qui assemble tout ça
+#
+# Exemple : AJOUTER UNE PAIRE (ex. 2 conteneurs « web-01 » / « web-02 », VIP .150) :
+#   1. scripts/ansible/gen-inventory.py : HA_PAIRS["ha_web"] = {"web-01", "web-02"}, puis le relancer
+#   2. group_vars/ha_web.yml :
+#        ka_pair: ha_web
+#        ka_description: VIP du site web
+#        ka_instance: VI_WEB
+#        ka_vrid: 150                      # unique sur le réseau ; convention : = dernier octet de la VIP
+#        ka_vip: 10.10.1.150
+#        ka_check: { name: chk_nginx, script: /usr/bin/pgrep -x nginx, fall: 2, rise: 2, weight: -60 }
+#   3. host_vars/web-01.yml : ka_state: MASTER, ka_priority: 150, ka_ip: <IP de web-01>
+#      host_vars/web-02.yml : ka_state: BACKUP, ka_priority: 100, ka_ip: <IP de web-02>
+#   4. ansible-vault edit ansible/group_vars/ha/vault.yml → ajouter ha_web: <mot de passe> dans vault_ka_auth_pass
+#   5. PR → CI verte → fusion → Semaphore « site (apply) » limité à ha_web
+#
+# Testé en CI à chaque PR (ansible/tests/keepalived.yml) : config générée, validée par keepalived -t, idempotence.
+# =====================================================================================================
+
+# Installe le paquet s'il manque (state: present = « doit être installé », pas « mettre à jour »).
+- name: Paquet keepalived
+  ansible.builtin.apt: { name: keepalived, state: present }
+
+# Les scripts viennent de scripts/ du dépôt (source unique, aussi utilisée par les scripts d'installation)
+- name: Script de notification (changement d'état → hub n8n)
+  ansible.builtin.copy: { src: "{{ ka_repo_root }}/scripts/notify/keepalived-notify", dest: /usr/local/sbin/keepalived-notify, mode: "0755" }
+
+# Contrôle d'isolement commun à toutes les paires (M9 de l'audit du 14/11/2026), voir le script.
+- name: Script de contrôle d'isolement
+  ansible.builtin.copy: { src: "{{ ka_repo_root }}/scripts/notify/keepalived-isole", dest: /usr/local/sbin/keepalived-isole, mode: "0755" }
+
+# content: écrit un fichier à partir d'un texte (au lieu d'un fichier source). vault_notify_token vient de
+# group_vars/ha/vault.yml, déchiffré en mémoire par Ansible grâce au mot de passe du coffre (jamais écrit en clair dans Git).
+- name: Jeton du hub pour keepalived-notify
+  ansible.builtin.copy:
+    content: "Authorization: Bearer {{ vault_notify_token }}\n"
+    dest: /etc/homelab-notify.header
+    mode: "0600"
+  diff: false   # contient le jeton
+
+# Certaines paires ont un script de contrôle maison (ka_check_file défini dans leur group_vars) ;
+# les autres utilisent une commande système (pgrep) et sautent cette tâche grâce à « when ».
+- name: Script de contrôle de la paire
+  ansible.builtin.copy: { src: "{{ ka_repo_root }}/{{ ka_check_file.src }}", dest: "{{ ka_check_file.dest }}", mode: "0755" }
+  when: ka_check_file is defined
+
+# template : remplit keepalived.conf.j2 avec les variables, puis :
+#   validate : teste le fichier AVANT de le mettre en place (%s = fichier temporaire) ; si keepalived le refuse,
+#              rien n'est remplacé → impossible de casser une paire avec une faute de frappe.
+#   backup   : garde l'ancienne version à côté (keepalived.conf.<date>~).
+- name: Configuration VRRP
+  ansible.builtin.template:
+    src: keepalived.conf.j2
+    dest: /etc/keepalived/keepalived.conf
+    mode: "0600"
+    backup: true
+    validate: keepalived -t -f %s
+  diff: false   # jamais de diff : il contiendrait auth_pass
+  notify: Recharger keepalived
+
+# ka_manage_service est faux uniquement dans le test CI (conteneur Docker sans systemd).
+- name: Service
+  ansible.builtin.systemd_service: { name: keepalived, enabled: true, state: started }
+  when: ka_manage_service

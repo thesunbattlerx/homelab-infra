@@ -1,0 +1,223 @@
+# Règles d'alerte générales (sites web, serveur storage, paires HA). Déployées par le rôle Ansible « prometheus ».
+# Anatomie d'une règle :
+#   alert:  nom (apparaît dans Telegram)     expr: requête PromQL ; l'alerte « s'allume » dès qu'elle renvoie un résultat
+#   for:    durée pendant laquelle expr doit rester vraie avant l'envoi (évite les fausses alertes passagères)
+#   labels.severity : critical / warning, utilisé par Alertmanager pour le routage
+#   annotations : texte du message ; {{ $labels.x }} = valeur d'une étiquette, {{ $value }} = résultat de expr
+# Tester une expr : Grafana → Explore → source Prometheus, coller l'expression. Vérifier un fichier :
+#   promtool check rules <fichier>   (le rôle le fait aussi avant chaque déploiement)
+groups:
+  # Sites web (job « blackbox ») : sondes HTTPS via le relais blackbox.
+  - name: blackbox_alerts
+    rules:
+      - alert: SiteDown
+        expr: probe_success{job!~"blackbox-ssl|hub-n8n"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Le site {{ $labels.instance }} est injoignable"
+          description: "Le probe HTTP échoue depuis plus de 2 minutes sur {{ $labels.instance }}."
+
+      # Toute cible Prometheus muette sans alerte dédiée (02/12/2026 : remplace les alertes « cible injoignable »
+      # de n8n HlSvcMonitor0001, qui sonnaient au 1er relevé raté). 15 min de silence avant d'alerter, puis
+      # maintien 30 min (une cible qui oscille = une seule alerte). Jobs avec leur propre alerte up==0 exclus,
+      # LLM exclus (veille et redémarrages fréquents, choix du 02/12/2026).
+      - alert: CibleInjoignable
+        expr: up{job!~"llm.*|node_exporter|blackbox_exporter|haproxy|loki|actual|pbs|pbs-host|pve-hosts|freebox|authentik-ha|crowdsec|ntopng|rpi|rpi-garage|rpi-kuma|snmp|snmp_routeur"} == 0
+        for: 15m
+        keep_firing_for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cible Prometheus injoignable : {{ $labels.job }} ({{ $labels.instance }})"
+          description: "Aucun relevé de {{ $labels.instance }} (job {{ $labels.job }}) depuis 15 min."
+
+      - alert: SiteHighLatency
+        expr: probe_duration_seconds{job!~"blackbox-ssl|hub-n8n"} > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Latence élevée sur {{ $labels.instance }}"
+          description: "Le temps de réponse dépasse 2s depuis 5 minutes ({{ $value }}s)."
+
+      # Certificat à moins de 14 jours : NPM renouvelle à 30 j, ansible/certs.yml (Semaphore, chaque jour) à 20 j.
+      # Arriver ici = les deux ont échoué (jeton Cloudflare, quota Let's Encrypt…).
+      - alert: SslExpiry
+        expr: (probe_ssl_earliest_cert_expiry - time()) / 86400 < 14
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Certificat de {{ $labels.instance }} : expire dans {{ $value | printf \"%.0f\" }} jours"
+          description: "Renouvellement automatique en échec. Lancer « certs (renew) » dans Semaphore et lire sa sortie."
+
+      - alert: BlackboxExporterDown
+        expr: up{job="blackbox_exporter"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Blackbox Exporter injoignable"
+          description: "Prometheus ne peut plus scraper le Blackbox Exporter depuis 2 minutes."
+
+  # Serveur storage (.16, job « node_exporter ») : CPU, mémoire, disques, charge.
+  - name: node_exporter_alerts
+    rules:
+      - alert: NodeExporterDown
+        expr: up{job="node_exporter"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Node Exporter injoignable sur {{ $labels.instance }}"
+          description: "Prometheus ne peut plus scraper node_exporter depuis 2 minutes."
+
+      - alert: HighCPUUsage
+        expr: 100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 85
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Utilisation CPU élevée sur {{ $labels.instance }}"
+          description: "Le CPU dépasse 85% d'utilisation depuis 10 minutes ({{ $value | printf \"%.1f\" }}%)."
+
+      - alert: HighMemoryUsage
+        expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100 > 90
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Utilisation mémoire élevée sur {{ $labels.instance }}"
+          description: "La mémoire dépasse 90% d'utilisation depuis 10 minutes ({{ $value | printf \"%.1f\" }}%)."
+
+      - alert: LowDiskSpace
+        expr: (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay"}) * 100 < 10
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Espace disque faible sur {{ $labels.instance }} ({{ $labels.mountpoint }})"
+          description: "Il reste moins de 10% d'espace disque libre sur {{ $labels.mountpoint }} ({{ $value | printf \"%.1f\" }}%)."
+
+      - alert: DiskWillFillIn24Hours
+        expr: predict_linear(node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"}[6h], 24*3600) < 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Disque {{ $labels.mountpoint }} sur {{ $labels.instance }} pourrait se remplir sous 24h"
+          description: "Basé sur la tendance actuelle, l'espace disque libre atteindra 0 dans moins de 24h."
+
+      - alert: HighSystemLoad
+        expr: node_load15 / count without (cpu, mode) (node_cpu_seconds_total{mode="idle"}) > 1.5
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Charge système élevée sur {{ $labels.instance }}"
+          description: "Le load average (15min) dépasse 1.5x le nombre de coeurs CPU depuis 15 minutes."
+
+  # Paires haute disponibilité (keepalived) : un nœud tombé = warning (plus de secours), une VIP tombée = critical.
+  - name: ha_alerts
+    rules:
+      - alert: AptCacheBackendDown
+        expr: haproxy_server_status{proxy="acng",state="UP"} == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cache APT {{ $labels.server }} hors service (vu par {{ $labels.node }})"
+          description: "HAProxy marque {{ $labels.server }} DOWN depuis 1 minute : le cache APT tourne sans redondance."
+
+      - alert: HAProxyDown
+        expr: up{job="haproxy"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "HAProxy injoignable sur {{ $labels.node }}"
+          description: "Prometheus ne peut plus scraper HAProxy sur {{ $labels.instance }} depuis 2 minutes : la VIP APT n'a plus de nœud de secours."
+
+      - alert: WazuhVipDown
+        expr: probe_success{job="wazuh-ha",node="vip"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "VIP Wazuh 10.10.1.136:1514 injoignable"
+          description: "Aucun manager Wazuh ne porte la VIP : les agents ne remontent plus d evenements (ils les gardent en tampon)."
+
+      - alert: WazuhManagerDown
+        expr: probe_success{job="wazuh-ha",node!="vip"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Manager Wazuh {{ $labels.node }} injoignable sur 1514"
+          description: "Le cluster Wazuh tourne sans redondance."
+
+      - alert: LokiDown
+        expr: up{job="loki"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Loki injoignable"
+          description: "Les journaux s accumulent sur chaque machine (systemd-journal-upload reprendra au retour de Loki)."
+
+      - alert: SsoDown
+        expr: probe_success{job="sso"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "SSO indisponible : {{ $labels.instance }}"
+          description: "Authentik ou Guacamole ne répond plus depuis 2 minutes. Accès de secours : comptes locaux (gestionnaire de secrets)."
+
+
+      - alert: SsoHaNodeDown
+
+        expr: probe_success{job="sso-ha",node!="vip"} == 0
+
+        for: 2m
+
+        labels:
+
+          severity: warning
+
+        annotations:
+
+          summary: "Nœud {{ $labels.service }} {{ $labels.node }} injoignable"
+
+          description: "Le service tient sur un seul nœud : plus de secours. Pour Authentik, vérifier « authentik-ha status » (reconstruction de la base nécessaire ?)."
+
+
+      - alert: SsoVipDown
+
+        expr: probe_success{job="sso-ha",node="vip"} == 0
+
+        for: 1m
+
+        labels:
+
+          severity: critical
+
+        annotations:
+
+          summary: "VIP {{ $labels.service }} ({{ $labels.instance }}) injoignable"
+
+          description: "Aucun nœud ne porte la VIP : vérifier keepalived sur les deux nœuds."
+
+      - alert: MailRelayDown
+        expr: probe_success{job="mail-relay"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Relais SMTP 10.10.1.144 injoignable"
+          description: "Les mails d'alerte ne partent plus (Telegram continue de fonctionner). Vérifier postfix dans CT 224 (pxe-02)."
+
+  # LLM local (CT 141) : désactivé pour bascule Tri-IA (GPU 100% Jellyfin)
+  # - name: llm_alerts (en sommeil jusqu'à l'arrivée du Mac Mini)

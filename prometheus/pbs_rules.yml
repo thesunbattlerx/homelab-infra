@@ -1,0 +1,76 @@
+# Règles d'alerte des 2 PBS (job « pbs », exporter maison scripts/pbs/pbs-exporter, CT 102).
+# Déployées par le rôle Ansible « prometheus ».
+# Anatomie d'une règle :
+#   alert:  nom (apparaît dans Telegram)     expr: requête PromQL ; l'alerte « s'allume » dès qu'elle renvoie un résultat
+#   for:    durée pendant laquelle expr doit rester vraie avant l'envoi (évite les fausses alertes passagères)
+#   labels.severity : critical / warning, utilisé par Alertmanager pour le routage
+#   annotations : texte du message ; {{ $labels.x }} = valeur d'une étiquette, {{ $value }} = résultat de expr
+# Tester une expr : Grafana → Explore → source Prometheus, coller l'expression. Vérifier un fichier :
+#   promtool check rules <fichier>   (le rôle le fait aussi avant chaque déploiement)
+groups:
+  - name: pbs
+    rules:
+      - alert: PBSInjoignable
+        expr: pbs_up == 0 or up{job="pbs"} == 0
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: "PBS {{ $labels.pbs }} injoignable"
+          description: "API du serveur de sauvegarde illisible depuis 10 min (éteint, jeton refusé ou certificat changé)."
+      - alert: PBSSauvegardesEnRetard
+        # sauvegardes du lundi au vendredi à 0 h : 80 h couvre le week-end
+        expr: time() - max by (ns) (pbs_group_last_backup_timestamp_seconds{pbs="principal", ns=~"pxe-0[12]"}) > 80 * 3600
+        labels: {severity: critical}
+        annotations:
+          summary: "Plus aucune sauvegarde de {{ $labels.ns }}"
+          description: "Dernière sauvegarde il y a {{ $value | humanizeDuration }} : tâche vzdump du nœud à vérifier."
+      - alert: PBSMiroirEnRetard
+        # « or … * 0 » : un namespace absent du miroir compte comme jamais copié (sinon aucune série, aucune alerte)
+        expr: >
+          max by (ns) (pbs_group_last_backup_timestamp_seconds{pbs="principal"})
+          - (max by (ns) (pbs_group_last_backup_timestamp_seconds{pbs="miroir"})
+             or max by (ns) (pbs_group_last_backup_timestamp_seconds{pbs="principal"}) * 0) > 30 * 3600
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: "Miroir PBS en retard sur {{ $labels.ns }}"
+          description: "Le miroir a {{ $value | humanizeDuration }} de retard : synchro « miroir-homelab » à vérifier."
+      - alert: PBSTacheEnEchec
+        expr: pbs_job_last_run_ok == 0
+        labels: {severity: warning}
+        annotations:
+          summary: "PBS {{ $labels.pbs }} : tâche {{ $labels.kind }} « {{ $labels.job }} » en échec"
+          description: "Dernière exécution en erreur (journal des tâches dans l'interface PBS)."
+      - alert: PBSDatastorePresquePlein
+        expr: pbs_datastore_used_bytes / pbs_datastore_total_bytes > 0.85
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "Datastore {{ $labels.store }} ({{ $labels.pbs }}) plein à {{ $value | humanizePercentage }}"
+          description: "Revoir la rétention (prune) ou ajouter de la place."
+      # Audit du 14/11/2026, action 11 : prévenir avant le seuil. Tendance des 7 derniers jours projetée à 14 jours ;
+      # « for: 6h » ignore les pics passagers (grosse sauvegarde avant ramasse-miettes).
+      - alert: PBSDatastorePleinSous14Jours
+        expr: >
+          predict_linear(pbs_datastore_used_bytes[7d], 14 * 86400) > pbs_datastore_total_bytes
+          and pbs_datastore_used_bytes / pbs_datastore_total_bytes > 0.5
+        for: 6h
+        labels: {severity: warning}
+        annotations:
+          summary: "Datastore {{ $labels.store }} ({{ $labels.pbs }}) plein dans moins de 14 jours au rythme actuel"
+          description: "Rythme de remplissage des 7 derniers jours. Revoir la rétention, lancer un ramasse-miettes ou ajouter un disque."
+      # F2 : surveillance du test de restauration hebdomadaire (Semaphore CT 202 -> Pushgateway -> Prometheus)
+      - alert: TestRestaurationEnEchec
+        expr: restore_test_succes == 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Test de restauration PBS en échec"
+          description: "Le dernier test de restauration hebdomadaire d'une sauvegarde a échoué."
+      - alert: TestRestaurationAbsent
+        expr: time() - restore_test_dernier_passage_secondes > 8 * 86400 or absent(restore_test_dernier_passage_secondes) == 1
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: "Test de restauration PBS absent"
+          description: "Aucun test de restauration enregistré depuis plus de 8 jours (timer restore-test)."

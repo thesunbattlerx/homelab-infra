@@ -1,0 +1,88 @@
+# Alertmanager (CT 104) : toutes les alertes Prometheus partent vers le hub n8n (Telegram + mail).
+# Chemin d'une alerte : Prometheus (règles *_rules.yml) → Alertmanager (ce fichier) → hub n8n → Telegram + mail.
+# route = arbre de routage ; ici une seule branche : tout va au récepteur « n8n ».
+# Exemple d'ajout (alertes critiques vers un autre récepteur) :
+#   routes:
+#     - matchers: [severity="critical"]
+#       receiver: autre
+route:
+  receiver: n8n
+  group_by: ['alertname']
+  group_wait: 30s          # regroupe les alertes qui arrivent ensemble
+  group_interval: 5m
+  repeat_interval: 4h      # rappel si l'alerte dure
+  routes:
+    # Watchdog (resilience_rules.yml) : toujours active, lue par scripts/notify/watchdog.sh, jamais envoyée.
+    - matchers: [alertname="Watchdog"]
+      receiver: nul
+    # Alertes Actual Budget (gestion financière personnelle : soldes bas, opérations à catégoriser).
+    # Déjà gérées par le résumé quotidien scripts/notify/actual.py : muet sur le canal d'infrastructure.
+    - matchers: [alertname=~"Actual(SoldeBas|ACategoriser)"]
+      receiver: nul
+    # canal="direct" (resilience_rules.yml) : hub en panne, coupure de courant… → Telegram SANS passer par n8n.
+    - matchers: [canal="direct"]
+      receiver: telegram-direct
+      repeat_interval: 1h
+    # Alertes qui ne se résolvent pas seules (ex. Authentik sans secours) : rappel toutes les heures.
+    # Le hub les reconnaît à l'étiquette action="requise" (bandeau + mail en plus de Telegram).
+    - matchers: [action="requise"]
+      receiver: n8n
+      repeat_interval: 1h
+    # Unité systemd en échec (règle Loki, scripts/loki/systemd-failure-alerts.sh) : une alerte par
+    # (hôte, unité), jamais de « résolu », rappel une fois par jour tant que l'échec se répète.
+    # Avant (01/12/2026) : un échec toutes les 10 min = alerte + « résolu » toutes les 10 min (~280 msg/j).
+    - matchers: [alertname="UniteSystemdEnEchec"]
+      receiver: n8n-sans-resolu
+      group_by: ['alertname', 'host', 'failed_unit']
+      repeat_interval: 24h
+    # info : jamais de message immédiat, tout va au résumé quotidien du hub (08:15).
+    - matchers: [severity="info"]
+      receiver: n8n-resume
+      repeat_interval: 24h
+    # warning : premier message immédiat, puis rappel une fois par jour (au lieu de toutes les 4 h).
+    - matchers: [severity="warning"]
+      receiver: n8n
+      repeat_interval: 24h
+receivers:
+  - name: nul              # aucun envoi
+  - name: n8n
+    webhook_configs:
+      - url: 'http://10.10.1.25:5678/webhook/homelab-notify'
+        send_resolved: true    # message « résolu » quand l'alerte s'arrête
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: /etc/alertmanager/n8n-token   # jeton du hub (600, Vaultwarden : « n8n – jeton du hub de notifications »)
+  # Même hub, sans « résolu » (alertes qui retombent et repartent toutes seules).
+  - name: n8n-sans-resolu
+    webhook_configs:
+      - url: 'http://10.10.1.25:5678/webhook/homelab-notify'
+        send_resolved: false
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: /etc/alertmanager/n8n-token
+  # Même hub, rangé dans le résumé quotidien (le hub lit ?route=resume).
+  - name: n8n-resume
+    webhook_configs:
+      - url: 'http://10.10.1.25:5678/webhook/homelab-notify?route=resume'
+        send_resolved: false
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: /etc/alertmanager/n8n-token
+  - name: telegram-direct
+    telegram_configs:
+      - bot_token_file: /etc/alertmanager/telegram-token   # même bot que le hub (600, posé par scripts/notify/alertmanager-direct.sh)
+        chat_id: 123456789
+        send_resolved: true
+# Inhibition : si une alerte critical est active, les warning de même nom et même instance sont tues
+# (évite deux messages pour un même problème).
+inhibit_rules:
+  - source_matchers: [severity="critical"]
+    target_matchers: [severity="warning"]
+    equal: [alertname, dev, instance]
+  # Hôte injoignable (node_exporter muet) : on tait ses autres alertes warning/info du même exporter.
+  - source_matchers: [alertname="NodeExporterDown"]
+    target_matchers: [severity=~"warning|info", canal!="direct", action!="requise"]
+    equal: [instance]

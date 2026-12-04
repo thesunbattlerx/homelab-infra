@@ -1,0 +1,10 @@
+#!/bin/bash
+# Proxy APT du homelab (appelé par APT via Acquire::http(s)::Proxy-Auto-Detect).
+# 1. VIP HA du cache 10.10.1.133:3142 (HAProxy + keepalived sur apt-ha-01 / apt-ha-02)
+# 2. sinon DIRECT : les mises à jour ne dépendent jamais du cache.
+# Test en 2 s max pour ne pas ralentir apt quand le cache est indisponible.
+if timeout 2 bash -c 'echo > /dev/tcp/10.10.1.133/3142' 2>/dev/null; then
+  echo "http://10.10.1.133:3142"
+else
+  echo "DIRECT"
+fi

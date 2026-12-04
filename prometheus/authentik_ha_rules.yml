@@ -1,0 +1,41 @@
+# Règles d'alerte de la réplication PostgreSQL d'Authentik HA (job « authentik-ha », métriques écrites par
+# « authentik-ha metrics » : scripts/authentik-ha/monitoring.sh). Déployées par le rôle Ansible « prometheus ».
+# Les « for » sont plus longs que le redémarrage d'un nœud Proxmox (~5 min), sauf pour le drapeau NEEDS_REBUILD,
+# qui ne disparaît jamais tout seul et demande toujours une action.
+# action: requise → Alertmanager rappelle toutes les heures (au lieu de 4 h) et le hub ajoute un mail
+# et un bandeau « ACTION REQUISE » (n8n/alertmanager.yml) : le 2026-10-22 l'alerte s'est perdue 5 jours dans Telegram.
+# Exemple à tester dans Grafana → Explore : sum(authentik_ha_pg_primary)   (doit valoir 1 : un seul primaire)
+groups:
+  - name: authentik_ha
+    rules:
+      - alert: AuthentikBaseAReconstruire
+        expr: authentik_ha_needs_rebuild == 1
+        for: 2m
+        labels: {severity: critical, action: requise}
+        annotations:
+          summary: "Authentik : base de {{ $labels.node }} à reconstruire"
+          description: "fence a arrêté ce PostgreSQL (évite un double primaire) : plus de secours. Sur ce nœud : pg-make-standby <IP du primaire> <slot> puis systemctl restart keepalived (note 14)."
+      - alert: AuthentikBaseSansReplique
+        # vu du primaire : aucune réplique connectée (réplique arrêtée, en retard de WAL, réseau…)
+        expr: sum(authentik_ha_pg_primary * authentik_ha_replicas_streaming) == 0 and sum(authentik_ha_pg_primary) == 1
+        for: 10m
+        labels: {severity: warning, action: requise}
+        annotations:
+          summary: "Authentik : la base n'a plus de réplique"
+          description: "Le primaire PostgreSQL n'envoie plus son flux à l'autre nœud depuis 10 min : une panne du primaire couperait Authentik. Lancer « authentik-ha status » sur les deux nœuds."
+      - alert: AuthentikBasePrimaireIncoherent
+        # 0 primaire = Authentik sans base ; 2 primaires = double primaire (fence aurait dû l'arrêter)
+        expr: sum(authentik_ha_pg_primary) != 1
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: "Authentik : {{ $value }} base(s) primaire(s) au lieu d'une"
+          description: "« authentik-ha status » sur les deux nœuds ; ne JAMAIS redémarrer un ancien primaire sans le reconstruire (note 14)."
+      - alert: AuthentikHaSupervisionMuette
+        # le timer fence ne tourne plus, ou node_exporter / le nœud ne répond plus
+        expr: up{job="authentik-ha"} == 0 or time() - authentik_ha_metrics_timestamp_seconds > 300
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Authentik HA : plus d'état reçu de {{ $labels.node }}"
+          description: "Vérifier sur le nœud : systemctl status authentik-ha-fence.timer prometheus-node-exporter."

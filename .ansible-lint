@@ -1,0 +1,18 @@
+# ansible-lint (CI Gitea Actions, .gitea/workflows/lint.yml). Profil « production » = le plus strict.
+# Profils du plus permissif au plus strict : min, basic, moderate, safety, shared, production.
+profile: production
+# offline : ne pas aller chercher de collections sur Internet pendant le lint (déjà installées par le job).
+offline: true
+# Dossiers ignorés : ils ne contiennent pas de playbooks Ansible.
+exclude_paths:
+  - .gitea/
+  - n8n/
+  - scripts/
+# Règles désactivées POUR TOUT LE DÉPÔT (toujours écrire pourquoi). Pour une seule ligne, préférer
+# un commentaire « # noqa: <règle> » au bout de la ligne concernée (voir ansible/updates.yml).
+skip_list:
+  # Les variables du rôle keepalived gardent le préfixe court ka_ : partagé par group_vars/ha_*, host_vars
+  # et le template, et lisible dans les 5 paires HA. Renommer en keepalived_* n'apporterait rien.
+  - var-naming[no-role-prefix]
+  # Signalé sur tout play en strategy: free ; aucun de ces plays n'utilise run_once (seul « Bilan », linéaire, le fait).
+  - run-once[play]

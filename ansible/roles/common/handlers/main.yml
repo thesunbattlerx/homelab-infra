@@ -1,0 +1,23 @@
+# Handlers du rôle common.
+# Un handler ne s'exécute QUE s'il a été « notifié » par une tâche qui a changé quelque chose
+# (notify: <nom exact du handler>), et une seule fois, à la fin du play, même si 3 tâches l'ont notifié.
+# Exemple : l'URL de Loki change ET le drop-in change → journal-upload n'est redémarré qu'une fois.
+# Pour forcer l'exécution plus tôt : tâche « ansible.builtin.meta: flush_handlers ».
+# daemon_reload : relire les fichiers .service / drop-in modifiés avant de redémarrer.
+- name: Redémarrer journal-upload
+  ansible.builtin.systemd_service: { name: systemd-journal-upload, state: restarted, daemon_reload: true }
+  when: common_manage_services
+# when : pas de systemd dans le conteneur de test CI.
+- name: Redémarrer wazuh-agent
+  ansible.builtin.systemd_service: { name: wazuh-agent, state: restarted }
+  when: common_manage_services
+- name: Redémarrer journald
+  ansible.builtin.systemd_service: { name: systemd-journald, state: restarted }
+  when: common_manage_services
+# ssh.socket actif (cas de presque tous les CT) : un sshd par connexion, qui relit la config ; rien à recharger.
+# Recharger ssh.service à côté du socket le fait tomber (« Cannot bind any address », vu le 14/11/2026).
+# Sinon try-reload-or-restart : ne fait rien si ssh est arrêté (leurre OpenCanary).
+- name: Recharger ssh  # noqa: command-instead-of-module (systemctl : rien à recharger si ssh.socket est actif)
+  ansible.builtin.shell: systemctl is-active -q ssh.socket || systemctl try-reload-or-restart ssh.service
+  changed_when: true
+  when: common_manage_services

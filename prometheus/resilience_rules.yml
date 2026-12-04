@@ -1,0 +1,128 @@
+# Résilience : ce qui doit alerter MÊME quand la chaîne normale est cassée, et le matériel des nœuds.
+# Déployé par le rôle Ansible « prometheus » (prom_rule_files).
+#
+# canal="direct" : Alertmanager envoie ces alertes DIRECTEMENT à Telegram (récepteur telegram-direct de
+# n8n/alertmanager.yml), sans passer par le hub n8n. Sinon, un hub en panne ferait taire… l'alerte « hub en panne ».
+groups:
+  - name: hub_notifications
+    rules:
+      - alert: HubNotificationsInjoignable
+        # Sonde directe de n8n (job hub-n8n, sans NPM) : le hub ne répond plus du tout.
+        expr: probe_success{job="hub-n8n"} == 0 or absent(probe_success{job="hub-n8n"})
+        for: 3m
+        labels: { severity: critical, canal: direct }
+        annotations:
+          summary: "Hub de notifications n8n injoignable"
+          description: "n8n (10.10.1.25:5678) ne répond plus depuis 3 min : les autres alertes n'arrivent plus sur Telegram."
+
+      - alert: HubNotificationsRefuse
+        # n8n répond mais refuse ou perd les alertes (jeton, workflow désactivé, erreur 500…).
+        expr: increase(alertmanager_notifications_failed_total{integration="webhook"}[15m]) > 0
+        for: 5m
+        labels: { severity: critical, canal: direct }
+        annotations:
+          summary: "Alertmanager n'arrive plus à remettre les alertes au hub n8n"
+          description: "{{ $value | humanize }} envois en échec en 15 min : vérifier le workflow HlNotifyHub0001 et le jeton."
+
+  - name: materiel_noeuds
+    rules:
+      - alert: NoeudSurBatterie
+        # pxe-01 est un portable : s'il passe sur batterie, c'est une coupure de courant (le reste du homelab est éteint).
+        expr: node_power_supply_online{power_supply=~"ADP.*|AC.*"} == 0
+        for: 1m
+        labels: { severity: critical, canal: direct }
+        annotations:
+          summary: "{{ $labels.node }} fonctionne sur batterie : coupure de courant ?"
+          description: "Secteur absent depuis 1 min sur {{ $labels.node }}."
+
+      - alert: NoeudBatterieFaible
+        expr: node_power_supply_capacity{power_supply=~"BAT.*"} < 30
+        for: 2m
+        labels: { severity: critical, canal: direct }
+        annotations:
+          summary: "Batterie de {{ $labels.node }} à {{ $value }} %"
+          description: "Arrêt imminent : éteindre proprement les CT si le courant ne revient pas."
+
+      - alert: NoeudTemperatureElevee
+        # Température CPU (coretemp) : seuil haut des deux processeurs = 82 °C (crit 100 °C).
+        expr: max by (node) (node_hwmon_temp_celsius{chip=~".*coretemp.*"}) > 85
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "CPU de {{ $labels.node }} à {{ $value | humanize }} °C"
+          description: "Au-dessus de 85 °C depuis 10 min : poussière, ventilation, ou charge anormale (voir Semaphore)."
+
+      - alert: NoeudInjoignable
+        # Le nœud entier ne répond plus (node_exporter du job pve-hosts). Pour pxe-01, cette alerte ne partira pas :
+        # Prometheus et Alertmanager sont dessus. C'est le rôle de la sonde Watchdog ci-dessous (Kuma sur le Pi).
+        expr: up{job=~"pve-hosts|pbs-host"} == 0
+        for: 3m
+        labels: { severity: critical, canal: direct }
+        annotations:
+          summary: "{{ $labels.node }} ne répond plus"
+          description: "node_exporter de {{ $labels.node }} muet depuis 3 min : nœud éteint, planté ou coupé du réseau."
+
+      - alert: NoeudRacinePleine
+        # / des nœuds (collecteur filesystem, scripts/pve/node-exporter.sh). Les thin pools sont suivis à part.
+        expr: node_filesystem_avail_bytes{job=~"pve-hosts|pbs-host", mountpoint="/"} / node_filesystem_size_bytes{job=~"pve-hosts|pbs-host", mountpoint="/"} < 0.10
+        for: 10m
+        labels: { severity: critical }
+        annotations:
+          summary: "/ de {{ $labels.node }} : moins de 10 % libre"
+          description: "Il reste {{ $value | humanizePercentage }} sur la racine : journaux, ISO ou sauvegardes locales à vider."
+
+  - name: disques_noeuds
+    rules:
+      # Santé SMART lue par les minuteries Debian smartmon et nvme (scripts/pve/node-exporter.sh), et par le Pi.
+      - alert: DisqueSmartEnEchec
+        expr: smartmon_device_smart_healthy == 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "SMART en échec : {{ $labels.disk }} sur {{ $labels.node }}"
+          description: "Le disque se déclare lui-même défaillant : copier ce qui compte et le remplacer."
+
+      - alert: DisqueSecteursRealloues
+        # Nouveaux secteurs réalloués ou en attente sur 24 h : un disque dur qui commence à lâcher.
+        expr: increase(smartmon_reallocated_sector_ct_raw_value[24h]) > 0 or smartmon_current_pending_sector_raw_value > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Secteurs défectueux en hausse : {{ $labels.disk }} sur {{ $labels.node }}"
+          description: "Surveiller : une hausse continue annonce la panne du disque."
+
+      - alert: NvmeAvertissementCritique
+        # Bit d'alerte du contrôleur NVMe (réserve basse, température, lecture seule, sauvegarde volatile…).
+        expr: nvme_critical_warning > 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "NVMe {{ $labels.device }} de {{ $labels.node }} en alerte (code {{ $value }})"
+          description: "Voir « smartctl -a /dev/nvme0 » sur le nœud (Critical Warning)."
+
+      - alert: NvmeErreursSupport
+        # Erreurs de support NVMe (données illisibles). pxe-01 en a déjà 97 (relevé du 14/11/2026) : on alerte sur la hausse.
+        expr: increase(nvme_media_errors_total[6h]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Nouvelles erreurs de support sur le NVMe de {{ $labels.node }}"
+          description: "+{{ $value | humanize }} en 6 h. Vérifier « smartctl -a » et l'état des sauvegardes de ce nœud."
+
+      - alert: NvmeUsure
+        expr: nvme_percentage_used_ratio > 0.80 or nvme_available_spare_ratio < nvme_available_spare_threshold_ratio
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: "NVMe de {{ $labels.node }} usé ({{ $value | humanizePercentage }})"
+          description: "Endurance presque épuisée ou réserve sous le seuil : prévoir le remplacement."
+
+  - name: watchdog
+    rules:
+      - alert: Watchdog
+        # Toujours active. Prometheus → Alertmanager vivants = cette alerte est présente dans Alertmanager.
+        # scripts/notify/watchdog.sh (CT 102) le vérifie chaque minute et prévient Uptime Kuma sur le Pi hors site ;
+        # sans nouvelle depuis 3 min, Kuma alerte sur Telegram : pxe-01, Prometheus ou Alertmanager est tombé.
+        # Route « nul » dans n8n/alertmanager.yml : jamais envoyée sur Telegram.
+        expr: vector(1)
+        labels: { severity: none }
+        annotations:
+          summary: "Chaîne d'alerte vivante (sonde permanente)"

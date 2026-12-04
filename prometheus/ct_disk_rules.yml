@@ -1,0 +1,54 @@
+# Alertes « disque plein » pour TOUS les CT (LXC) des 2 nœuds. Déployées par le rôle Ansible « prometheus ».
+#
+# Pourquoi pas node_exporter dans chaque CT ? Inutile : prometheus-pve-exporter (.18, jobs pve-pxe01 / pve-pxe02)
+# lit déjà, via l'API Proxmox, l'occupation du disque racine de chaque CT :
+#   pve_disk_usage_bytes{id="lxc/121", instance="10.10.1.10"}   → octets utilisés
+#   pve_disk_size_bytes{...}                                      → taille du disque
+#   pve_guest_info{id, instance, name, node}                      → le NOM du CT (pour un message lisible)
+#   pve_up{id, instance}                                          → 1 si le CT est démarré
+# Un nouveau CT est donc surveillé AUTOMATIQUEMENT, sans rien installer dedans.
+#
+# Attention : les 2 nœuds ne forment pas un cluster, les numéros se répètent (CT 100 = grafana sur pxe-01,
+# gitea sur pxe-02). On relie donc toujours les séries sur (id, instance), jamais sur id seul.
+#   « * on(id, instance) group_left(name, node) pve_guest_info » : ajoute les étiquettes name et node du CT
+#   (pve_guest_info vaut toujours 1 : la multiplication ne change pas la valeur).
+#   Les parenthèses comptent : en PromQL « * » passe avant « > », qui passe avant « and ».
+#   « and on(id, instance) pve_up == 1 » : seulement les CT démarrés.
+# Exemple dans Grafana → Explore, les 5 CT les plus pleins (en %) :
+#   topk(5, 100 * pve_disk_usage_bytes{id=~"lxc/.+"} / pve_disk_size_bytes * on(id, instance) group_left(name) pve_guest_info)
+# Agrandir un CT qui alerte (sur le nœud, à chaud) : pct resize <id> rootfs +4G
+groups:
+  - name: ct-disque
+    rules:
+      - alert: CtDisquePresquePlein
+        expr: |
+          (100 * pve_disk_usage_bytes{id=~"lxc/.+"} / pve_disk_size_bytes * on(id, instance) group_left(name, node) pve_guest_info) > 85
+            and on(id, instance) pve_up == 1
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "CT {{ $labels.name }} ({{ $labels.id }} sur {{ $labels.node }}) : disque à {{ $value | printf \"%.0f\" }} %"
+          description: "Faire de la place (journaux, cache apt : apt clean) ou agrandir : pct resize {{ $labels.id | reReplaceAll \"lxc/\" \"\" }} rootfs +4G sur {{ $labels.node }}."
+      - alert: CtDisquePlein
+        expr: |
+          (100 * pve_disk_usage_bytes{id=~"lxc/.+"} / pve_disk_size_bytes * on(id, instance) group_left(name, node) pve_guest_info) > 95
+            and on(id, instance) pve_up == 1
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "CT {{ $labels.name }} ({{ $labels.id }} sur {{ $labels.node }}) : disque PLEIN à {{ $value | printf \"%.0f\" }} %"
+          description: "Les services du CT vont tomber en panne d'écriture (bases de données, journaux). Agir maintenant."
+      # Tendance : à ce rythme (mesuré sur 12 h), le disque sera plein dans moins de 24 h.
+      # for: 2h + 12 h de mesure : ignore les pics qui retombent (transcodages Jellyfin, grosse mise à jour).
+      - alert: CtDisqueSeRemplit
+        expr: |
+          # Rapport « occupation prévue dans 24 h / taille » > 1 : le disque déborde. Les 2 séries ont exactement
+          # les mêmes étiquettes (id, instance, job) : la division les associe sans « on() » (qui effacerait name/node).
+          (predict_linear(pve_disk_usage_bytes{id=~"lxc/.+"}[12h], 24 * 3600) / pve_disk_size_bytes
+            * on(id, instance) group_left(name, node) pve_guest_info) > 1
+            and on(id, instance) pve_up == 1
+        for: 2h
+        labels: { severity: warning }
+        annotations:
+          summary: "CT {{ $labels.name }} ({{ $labels.id }} sur {{ $labels.node }}) : disque plein dans moins de 24 h à ce rythme"
+          description: "Quelque chose écrit beaucoup (journaux qui s'emballent ?). Voir le tableau Grafana « Journaux (Loki) »."

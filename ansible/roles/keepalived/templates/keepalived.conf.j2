@@ -1,0 +1,61 @@
+# Géré par Ansible (homelab-iac, rôle keepalived) : ne pas modifier à la main.
+# {{ ka_description }}
+{# Jinja2 : doubles accolades = valeur insérée ; accolade-pourcent = logique (if, for) ; accolade-dièse = commentaire, jamais écrit dans le fichier produit. #}
+{% if ka_nopreempt %}
+# nopreempt : la VIP ne revient pas toute seule sur l'ancien nœud après une bascule.
+{% endif %}
+global_defs {
+    router_id {{ ka_router_id }}
+    script_user root
+    enable_script_security
+}
+{# vrrp_script : contrôle exécuté toutes les « interval » secondes. « fall » échecs d'affilée = KO, « rise » succès = OK.
+   Avec weight négatif : KO baisse la priorité de ce nœud (ex. 150 - 60 = 90 < 100 → l'autre devient MASTER).
+   Sans weight : KO met le nœud en état FAULT (il lâche la VIP). #}
+vrrp_script {{ ka_check.name }} {
+    script "{{ ka_check.script }}"
+    interval {{ ka_check.interval | default(2) }}
+    fall {{ ka_check.fall }}
+    rise {{ ka_check.rise }}
+{% if ka_check.weight is defined %}
+    weight {{ ka_check.weight }}
+{% endif %}
+}
+{# Contrôle d'isolement (audit du 14/11, M9), SANS weight : échec = FAULT, la VIP est lâchée.
+   Arguments : passerelle du LAN, puis l'IP du partenaire de paire. #}
+vrrp_script chk_isole {
+    script "/usr/local/sbin/keepalived-isole {{ ka_passerelle }} {% for h in groups[ka_pair] | difference([inventory_hostname]) %}{{ hostvars[h].ka_ip }}{% endfor %}"
+    interval 2
+    fall 3
+    rise 2
+}
+vrrp_instance {{ ka_instance }} {
+    state {{ ka_state }}
+{% if ka_nopreempt %}
+    nopreempt
+{% endif %}
+    interface eth0
+    virtual_router_id {{ ka_vrid }}
+    notify "{{ ka_notify }}"
+    priority {{ ka_priority }}
+    advert_int 1
+    # unicast : pas de dépendance au multicast sur les bridges Proxmox
+    unicast_src_ip {{ ka_ip }}
+{# Boucle Jinja : les membres du groupe de la paire SAUF moi-même = mon partenaire ; on écrit son IP. #}
+    unicast_peer {
+{% for h in groups[ka_pair] | difference([inventory_hostname]) %}
+        {{ hostvars[h].ka_ip }}
+{% endfor %}
+    }
+    authentication {
+        auth_type PASS
+        auth_pass {{ vault_ka_auth_pass[ka_pair] }}
+    }
+    virtual_ipaddress {
+        {{ ka_vip }}/24 dev eth0
+    }
+    track_script {
+        {{ ka_check.name }}
+        chk_isole
+    }
+}

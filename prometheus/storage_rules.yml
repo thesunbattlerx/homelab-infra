@@ -1,0 +1,47 @@
+# Alertes « stockage Proxmox presque plein » : les POOLS des 2 nœuds (local-lvm, ssd-sdb, local, PBS…),
+# pas les disques des CT (ceux-là : ct_disk_rules.yml). Déployées par le rôle Ansible « prometheus ».
+#
+# Pourquoi c'est critique : local-lvm et ssd-sdb sont des pools LVM-thin SURPROVISIONNÉS (la somme des disques
+# des CT dépasse la taille du pool : 652 Gio pour 349 Gio sur pxe-01, 1,63 Tio pour 1,36 Tio sur pxe-02).
+# Si un pool thin atteint 100 %, TOUS les CT qui écrivent dessus passent en lecture seule ou se corrompent.
+#
+# Première protection, sur les nœuds (/etc/lvm/lvm.conf, hors Ansible) depuis le 2026-11-03 :
+#   thin_pool_autoextend_threshold = 80   → dmeventd agrandit le pool dès 80 %…
+#   thin_pool_autoextend_percent   = 20   → … de 20 % à chaque fois, tant qu'il reste de la place dans le VG.
+# Sur pxe-01 le VG n'a que 16 Gio libres : l'extension automatique ne suffira pas longtemps → ces alertes.
+#
+# Les séries viennent de prometheus-pve-exporter (jobs pve-pxe01 / pve-pxe02) :
+#   pve_disk_usage_bytes{id="storage/pxe-01/local-lvm"} et pve_disk_size_bytes{...}
+# Pour un pool LVM-thin, « usage » = la part DONNÉES du pool (le Data% de « lvs »). La part MÉTADONNÉES (Meta%)
+# n'est pas exposée : la vérifier à la main (lvs -o lv_name,data_percent,metadata_percent) ; l'extension
+# automatique ci-dessus agrandit aussi les métadonnées.
+# Exemple dans Grafana → Explore :
+#   100 * pve_disk_usage_bytes{id=~"storage/.+"} / pve_disk_size_bytes
+groups:
+  - name: stockage-pve
+    rules:
+      - alert: StockagePvePresquePlein
+        expr: |
+          (100 * pve_disk_usage_bytes{id=~"storage/.+"} / pve_disk_size_bytes) > 80
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "Stockage {{ $labels.id }} à {{ $value | printf \"%.0f\" }} %"
+          description: "Pool LVM-thin : l'extension automatique s'enclenche à 80 % s'il reste de la place dans le VG (vgs). Faire de la place (snapshots oubliés : pct listsnapshot ; anciennes sauvegardes locales) ou ajouter un disque au VG."
+      - alert: StockagePvePlein
+        expr: |
+          (100 * pve_disk_usage_bytes{id=~"storage/.+"} / pve_disk_size_bytes) > 90
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Stockage {{ $labels.id }} PRESQUE PLEIN : {{ $value | printf \"%.0f\" }} %"
+          description: "À 100 %, les CT de ce pool thin passent en lecture seule ou se corrompent. Agir maintenant : supprimer des snapshots, déplacer un CT (pct move-volume) ou agrandir le VG."
+      # Tendance : à ce rythme (mesuré sur 24 h), le pool sera plein dans moins de 3 jours.
+      - alert: StockagePveSeRemplit
+        expr: |
+          predict_linear(pve_disk_usage_bytes{id=~"storage/.+"}[24h], 3 * 24 * 3600) / pve_disk_size_bytes > 1
+        for: 2h
+        labels: { severity: warning }
+        annotations:
+          summary: "Stockage {{ $labels.id }} : plein dans moins de 3 jours à ce rythme"
+          description: "Quelque chose remplit le pool (snapshot qui grossit, sauvegarde locale, CT qui écrit beaucoup). Voir Grafana."

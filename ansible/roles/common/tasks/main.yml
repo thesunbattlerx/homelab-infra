@@ -1,0 +1,115 @@
+# =====================================================================================================
+# Rôle « common » : le SOCLE appliqué à toutes les machines (2 nœuds Proxmox + tous les LXC).
+#
+# Structure d'un rôle Ansible (chaque dossier est optionnel) :
+#   tasks/main.yml     → les tâches, exécutées dans l'ordre (ce fichier)
+#   defaults/main.yml  → valeurs par défaut des variables (les plus faibles : tout le reste les écrase)
+#   handlers/main.yml  → actions déclenchées seulement si une tâche a CHANGÉ quelque chose (notify:)
+#   files/             → fichiers copiés tels quels (ansible.builtin.copy: src: <nom>)
+#   templates/         → fichiers Jinja2 (*.j2) remplis avec les variables (ansible.builtin.template)
+#
+# Chaque tâche = un MODULE (copy, apt, lineinfile…) qui décrit un ÉTAT voulu, pas une commande.
+# Ansible compare avec l'état réel : s'il est déjà bon → « ok », sinon il corrige → « changed ».
+# C'est l'IDEMPOTENCE : relancer le rôle 10 fois donne le même résultat, sans rien casser.
+#
+# Les « when: common_xxx » permettent de désactiver une partie sur certains hôtes, via group_vars :
+#   group_vars/apt_cache.yml      → common_apt_proxy: false        (les caches APT ne se proxient pas eux-mêmes)
+#   group_vars/journal_server.yml → common_journal_upload: false   (loki reçoit, il n'envoie pas)
+#   group_vars/wazuh_managers.yml → common_wazuh_agent: false      (les managers n'ont pas d'agent)
+#
+# Testé en CI à chaque PR (ansible/tests/common.yml) : passe à blanc, application, idempotence.
+# =====================================================================================================
+# Peu de tâches, des boucles : avec proxmox_pct_remote chaque tâche = une connexion SSH par hôte (paramiko, pas de ControlPersist)
+
+# 1. APT passe par le cache du homelab (VIP .133) s'il répond, sinon va directement sur Internet.
+#    loop : la même tâche pour chaque élément de la liste ; {{ item.xxx }} = l'élément courant.
+#    loop_control.label : ce qui s'affiche dans la sortie (sinon tout le dictionnaire).
+- name: Proxy APT (VIP du cache, sinon DIRECT)
+  ansible.builtin.copy: { src: "{{ item.src }}", dest: "{{ item.dest }}", mode: "{{ item.mode }}" }
+  loop:
+    - { src: apt-proxy-detect, dest: /usr/local/bin/apt-proxy-detect, mode: "0755" }
+    - { src: 00apt-cacher-ng, dest: /etc/apt/apt.conf.d/00apt-cacher-ng, mode: "0644" }
+  loop_control: { label: "{{ item.dest }}" }
+  when: common_apt_proxy
+
+# 2. Journaux → Loki. Le paquet systemd-journal-remote fournit systemd-journal-upload,
+#    qui envoie le journal local au récepteur du CT 121 (loki).
+- name: Journaux vers Loki (paquet)
+  ansible.builtin.apt: { name: systemd-journal-remote, state: present }
+  when: common_journal_upload
+
+# lineinfile : garantit qu'UNE ligne est présente. regexp trouve la ligne à remplacer (même commentée « #URL= »),
+# sinon la ligne est ajoutée après [Upload]. notify : si la ligne change, le handler redémarre le service (à la fin).
+- name: Journaux vers Loki (URL du récepteur)
+  ansible.builtin.lineinfile:
+    path: /etc/systemd/journal-upload.conf
+    regexp: '^#?URL='
+    line: "URL={{ common_journal_url }}"
+    insertafter: '^\[Upload\]'
+    create: true   # en --check sur un hôte neuf, le paquet n'est pas installé : le fichier n'existe pas encore
+    mode: "0644"
+  when: common_journal_upload
+  notify: Redémarrer journal-upload
+
+# Surcharge systemd (« drop-in ») : on ne modifie jamais le fichier .service du paquet, on ajoute un fichier
+# dans <service>.service.d/ qui remplace certaines options. Ici : redémarrer sans limite si Loki est absent.
+- name: Journaux vers Loki (dossier de surcharge systemd)
+  ansible.builtin.file: { path: /etc/systemd/system/systemd-journal-upload.service.d, state: directory, mode: "0755" }
+  when: common_journal_upload
+
+- name: Journaux vers Loki (redémarrage sans limite)
+  ansible.builtin.copy:
+    src: journal-upload-restart.conf
+    dest: /etc/systemd/system/systemd-journal-upload.service.d/restart.conf
+    mode: "0644"
+  when: common_journal_upload
+  notify: Redémarrer journal-upload
+
+# 2 bis. Place disque : les petits CT (2-4 Go) se remplissaient de journaux et de paquets déjà installés
+#    (nettoyage ponctuel : scripts/maintenance/cleanup-ct.sh). Journal plafonné seulement là où il part dans Loki.
+- name: Place disque (dossier de configuration de journald)
+  ansible.builtin.file: { path: /etc/systemd/journald.conf.d, state: directory, mode: "0755" }
+  when: common_journal_upload
+
+- name: Place disque (journal local plafonné à 100 Mo)
+  ansible.builtin.copy:
+    src: journald-taille.conf
+    dest: /etc/systemd/journald.conf.d/homelab-taille.conf
+    mode: "0644"
+  when: common_journal_upload
+  notify: Redémarrer journald
+
+- name: Place disque (APT ne garde pas les paquets téléchargés)
+  ansible.builtin.copy: { src: 10homelab-sans-cache, dest: /etc/apt/apt.conf.d/10homelab-sans-cache, mode: "0644" }
+
+# 3. Agent Wazuh : pointer vers la VIP des managers (.136) au lieu d'un manager précis.
+#    replace : remplace TOUTES les correspondances de l'expression régulière dans le fichier.
+#    Ce rôle n'INSTALLE pas l'agent (fait par scripts/wazuh/deploy.sh) : il corrige seulement sa cible.
+- name: Agent Wazuh vers la VIP
+  ansible.builtin.replace:
+    path: /var/ossec/etc/ossec.conf
+    regexp: '<address>[^<]*</address>'
+    replace: "<address>{{ common_wazuh_manager }}</address>"
+  when: common_wazuh_agent
+  notify: Redémarrer wazuh-agent
+
+# 3 bis. SSH : root par clé seulement, plus aucun mot de passe (fichier lu en premier : voir son en-tête).
+#    validate : sshd relit le fichier avant de le mettre en place ; une erreur de syntaxe n'arrive jamais en service.
+- name: SSH sans mot de passe
+  ansible.builtin.copy:
+    src: sshd-homelab.conf
+    dest: /etc/ssh/sshd_config.d/00-homelab.conf
+    mode: "0644"
+    validate: /usr/sbin/sshd -t -f %s
+  when: common_ssh_durci
+  notify: Recharger ssh
+
+# 4. Services démarrés et activés au boot. La clé « active » de chaque élément dit si le service concerne cet hôte.
+#    common_manage_services est faux uniquement dans le test CI (conteneur Docker sans systemd).
+- name: Services actifs
+  ansible.builtin.systemd_service: { name: "{{ item.name }}", enabled: true, state: started }
+  loop:
+    - { name: systemd-journal-upload, active: "{{ common_journal_upload }}" }
+    - { name: wazuh-agent, active: "{{ common_wazuh_agent }}" }
+  loop_control: { label: "{{ item.name }}" }
+  when: common_manage_services and item.active | bool   # pas « on » : en YAML 1.1 c'est le booléen true

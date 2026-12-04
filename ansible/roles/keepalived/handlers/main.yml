@@ -1,0 +1,4 @@
+# reload (pas restart) : garde l'état VRRP, la VIP ne bouge pas si la config est équivalente
+- name: Recharger keepalived
+  ansible.builtin.systemd_service: { name: keepalived, state: reloaded }
+  when: ka_manage_service

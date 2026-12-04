@@ -1,0 +1,13 @@
+# Valeurs par défaut du rôle common. Priorité la plus FAIBLE d'Ansible : tout le reste les écrase.
+# Ordre (du plus faible au plus fort, simplifié) : defaults du rôle < group_vars/all < group_vars/<groupe>
+#   < host_vars/<hôte> < vars: du play < -e en ligne de commande.
+# Exemple : pour envoyer les journaux d'UN hôte ailleurs, créer ansible/host_vars/<hôte>.yml avec
+#   common_journal_url: http://10.10.1.99:19532
+# Socle commun des nœuds et LXC. Les exceptions se règlent par group_vars.
+common_apt_proxy: true            # faux sur les caches APT eux-mêmes
+common_journal_upload: true       # faux sur loki (c'est lui qui reçoit)
+common_wazuh_agent: true          # faux sur les managers Wazuh
+common_journal_url: http://10.10.1.138:19532
+common_wazuh_manager: 10.10.1.136   # VIP des managers
+common_ssh_durci: true           # faux dans le test CI (pas de sshd dans le conteneur)
+common_manage_services: true     # faux dans le test CI (conteneur Docker sans systemd)
